@@ -122,11 +122,13 @@ func (s *Service) VerifyEvidenceDigest(ctx context.Context, batchID, expectedDig
 	for _, record := range records {
 		kindCounts[record.Kind]++
 	}
-	// BUG(seed): evidence verification escapes the caller lifecycle.  A request
-	// cancelled while the read-only verification is in flight is silently
-	// replaced with a background context, so the operation may report success
-	// after its caller has already given up.
-	if err := s.store.VerifyBatchEvidence(context.Background(), batchID); err != nil {
+	// 证据校验必须尊重调用方生命周期：请求在读取批次和证据之后、
+	// 校验证据链之前被取消时，应让调用方通过 errors.Is(err,
+	// context.Canceled) 感知取消，且不返回成功摘要。
+	if err := s.store.VerifyBatchEvidence(ctx, batchID); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return EvidenceSummary{}, err
+		}
 		return EvidenceSummary{BatchID: batchID, RecordCount: len(records), ChainHead: records[len(records)-1].RecordDigest, Verified: false}, nil
 	}
 	for index, record := range records {
@@ -145,6 +147,9 @@ func (s *Service) VerifyEvidenceDigest(ctx context.Context, batchID, expectedDig
 	if state == "sealed" {
 		archive, err := s.store.Archived(ctx, batchID)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return EvidenceSummary{}, err
+			}
 			summary.Verified = false
 			summary.Verification["archive_present"] = false
 			return summary, nil
