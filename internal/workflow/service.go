@@ -262,6 +262,7 @@ func (s *Service) mutate(ctx context.Context, batchID, requestID string, expecte
 	if err != nil {
 		return CommandResponse{}, err
 	}
+	s.invalidateEvidenceCache(batch.BatchID)
 	response.EvidenceDigest = commitResult.EvidenceDigest
 	return response, nil
 }
@@ -275,6 +276,13 @@ func (s *Service) batchLock(id string) *sync.Mutex {
 	lock := &sync.Mutex{}
 	s.locks[id] = lock
 	return lock
+}
+
+// invalidateEvidenceCache 清除指定批次的证据摘要缓存，确保后续查询读取最新状态。
+func (s *Service) invalidateEvidenceCache(batchID string) {
+	s.evidenceCacheMu.Lock()
+	delete(s.evidenceCache, batchID)
+	s.evidenceCacheMu.Unlock()
 }
 
 func validation(message string) error { return fmt.Errorf("%w: %s", ErrValidation, message) }

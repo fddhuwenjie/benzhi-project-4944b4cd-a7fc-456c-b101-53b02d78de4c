@@ -96,6 +96,7 @@ func (s *Service) Register(ctx context.Context, in RegisterInput) (CommandRespon
 	if err != nil {
 		return CommandResponse{}, err
 	}
+	s.invalidateEvidenceCache(batch.BatchID)
 	response.EvidenceDigest = commit.EvidenceDigest
 	return response, nil
 }
