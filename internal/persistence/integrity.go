@@ -2,6 +2,8 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -170,25 +172,108 @@ func (d *Database) verifyCommandResults(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	type commandRow struct {
+		requestID, batchID string
+		response           []byte
+	}
+	pending := make([]commandRow, 0)
 	for rows.Next() {
-		var requestID, batchID string
-		var response []byte
-		if err := rows.Scan(&requestID, &batchID, &response); err != nil {
+		var item commandRow
+		if err := rows.Scan(&item.requestID, &item.batchID, &item.response); err != nil {
+			rows.Close()
 			return err
 		}
-		var envelope struct {
-			BatchID  string          `json:"batch_id"`
-			Revision int64           `json:"revision"`
-			Status   workflow.Status `json:"status"`
-			Event    string          `json:"event"`
+		pending = append(pending, item)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	cache := make(map[string][]workflow.EvidenceRecord)
+	for _, item := range pending {
+		records, ok := cache[item.batchID]
+		if !ok {
+			records, err = d.Evidence(ctx, item.batchID)
+			if err != nil {
+				return fmt.Errorf("批次 %s 证据记录读取失败: %w", item.batchID, err)
+			}
+			cache[item.batchID] = records
 		}
-		if err := json.Unmarshal(response, &envelope); err != nil {
-			return fmt.Errorf("request_id %s 的幂等响应无效: %w", requestID, err)
-		}
-		if envelope.BatchID != batchID || envelope.Revision < 1 || envelope.Status == "" || envelope.Event == "" {
-			return fmt.Errorf("request_id %s 的幂等响应与批次索引不一致", requestID)
+		if err := verifyResponseAgainstEvidence(item.requestID, item.batchID, item.response, records); err != nil {
+			return err
 		}
 	}
-	return rows.Err()
+	return nil
+}
+
+// verifyResponseAgainstEvidence deterministically binds a stored command
+// response to the immutable evidence chain. The response must reference the
+// record digest of the evidence event produced by the same request, and its
+// business result must hash to that evidence record's payload digest. Any
+// tamper of the response body diverges from the evidence event and fails.
+func verifyResponseAgainstEvidence(requestID, batchID string, response []byte, records []workflow.EvidenceRecord) error {
+	if !json.Valid(response) {
+		return fmt.Errorf("request_id %s 的幂等响应不是有效 JSON", requestID)
+	}
+	var envelope struct {
+		BatchID        string          `json:"batch_id"`
+		Revision      int64           `json:"revision"`
+		Status        workflow.Status `json:"status"`
+		Event         string          `json:"event"`
+		Result        json.RawMessage `json:"result"`
+		EvidenceDigest string         `json:"evidence_digest"`
+	}
+	if err := json.Unmarshal(response, &envelope); err != nil {
+		return fmt.Errorf("request_id %s 的幂等响应无效: %w", requestID, err)
+	}
+	if envelope.BatchID != batchID || envelope.Revision < 1 || envelope.Status == "" || envelope.Event == "" {
+		return fmt.Errorf("request_id %s 的幂等响应与批次索引不一致", requestID)
+	}
+	if len(envelope.Result) == 0 || len(envelope.EvidenceDigest) != 64 {
+		return fmt.Errorf("request_id %s 的幂等响应缺少业务结果或证据摘要", requestID)
+	}
+	var match *workflow.EvidenceRecord
+	for index := range records {
+		if records[index].RecordDigest == envelope.EvidenceDigest {
+			match = &records[index]
+			break
+		}
+	}
+	if match == nil {
+		return fmt.Errorf("request_id %s 的幂等响应引用的证据摘要不在批次 %s 的证据链中", requestID, batchID)
+	}
+	resultDigest, err := canonicalDigest(envelope.Result)
+	if err != nil {
+		return fmt.Errorf("request_id %s 的幂等响应业务结果规范化失败: %w", requestID, err)
+	}
+	payloadDigest, err := canonicalDigest(match.Payload)
+	if err != nil {
+		return fmt.Errorf("request_id %s 的对应证据事件载荷规范化失败: %w", requestID, err)
+	}
+	if resultDigest != payloadDigest {
+		return fmt.Errorf("request_id %s 的幂等响应业务结果与对应证据事件的载荷摘要不一致", requestID)
+	}
+	if match.Kind != envelope.Event {
+		return fmt.Errorf("request_id %s 的幂等响应事件与对应证据记录类型不一致", requestID)
+	}
+	return nil
+}
+
+// canonicalDigest returns the SHA-256 hex digest of the canonical JSON form
+// of the supplied value. JSON objects produced by encoding/json already use
+// sorted keys, so re-encoding any decoded value yields a stable digest that
+// is independent of field ordering and whitespace in the stored bytes.
+func canonicalDigest(value json.RawMessage) (string, error) {
+	var decoded any
+	if err := json.Unmarshal(value, &decoded); err != nil {
+		return "", err
+	}
+	canonical, err := json.Marshal(decoded)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(canonical)
+	return hex.EncodeToString(sum[:]), nil
 }

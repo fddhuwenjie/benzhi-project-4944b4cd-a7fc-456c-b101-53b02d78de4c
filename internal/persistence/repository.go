@@ -28,12 +28,20 @@ func (d *Database) Get(ctx context.Context, batchID string) (workflow.Snapshot, 
 func (d *Database) FindRequest(ctx context.Context, requestID string) (string, []byte, bool, error) {
 	var fingerprint string
 	var response []byte
-	err := d.db.QueryRowContext(ctx, `SELECT fingerprint, response FROM command_results WHERE request_id = ?`, requestID).Scan(&fingerprint, &response)
+	var batchID string
+	err := d.db.QueryRowContext(ctx, `SELECT fingerprint, response, batch_id FROM command_results WHERE request_id = ?`, requestID).Scan(&fingerprint, &response, &batchID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil, false, nil
 	}
 	if err != nil {
 		return "", nil, false, fmt.Errorf("读取幂等结果: %w", err)
+	}
+	records, err := d.Evidence(ctx, batchID)
+	if err != nil {
+		return "", nil, false, fmt.Errorf("校验幂等结果证据: %w", err)
+	}
+	if err := verifyResponseAgainstEvidence(requestID, batchID, response, records); err != nil {
+		return "", nil, false, err
 	}
 	return fingerprint, response, true, nil
 }
